@@ -94,7 +94,7 @@ defmodule SymphonyElixir.GitHub.Client do
 
   defp fetch_candidates(config, _, states, request) do
     if MapSet.member?(states, "open") and File.lstat(queue_hold()) == {:error, :enoent} do
-      queued_issue(config.queue, config, request, states)
+      queued_issue(config.queue, config, request)
     else
       {:ok, []}
     end
@@ -117,7 +117,7 @@ defmodule SymphonyElixir.GitHub.Client do
 
   defp refresh(%{queue: [head | _]} = config, ids, request) do
     if Integer.to_string(head) in ids do
-      queued_issue(config.queue, config, request, MapSet.new(["open"]))
+      queued_issue(config.queue, config, request)
     else
       {:ok, []}
     end
@@ -133,15 +133,14 @@ defmodule SymphonyElixir.GitHub.Client do
 
   defp valid_queue?(_), do: false
 
-  defp queued_issue([], _, _, _), do: {:ok, []}
+  defp queued_issue([], _, _), do: {:ok, []}
 
-  defp queued_issue([number | _], settings, request, states) do
+  defp queued_issue([number | _], settings, request) do
     path = repository_issue_path(settings, number)
     repo_url = settings.api_url <> "/repos/" <> encoded_repo(settings.repo)
 
     with {:ok, row} <- request_with_settings("GET", path, %{}, nil, settings, request, false),
-         %{"repository_url" => ^repo_url, "number" => ^number, "state" => state} <- row,
-         true <- state == "open" and MapSet.member?(states, state),
+         %{"repository_url" => ^repo_url, "number" => ^number, "state" => "open"} <- row,
          %Issue{dispatchable: true} = issue <- normalize_issue(row, settings.repo),
          :ok <- check_dependencies(row, path, settings, request) do
       {:ok, [%{issue | native_ref: Map.put(issue.native_ref, "serial_queue", true)}]}
@@ -156,7 +155,7 @@ defmodule SymphonyElixir.GitHub.Client do
     if Regex.match?(~r/\b(?:depends\s+on|blocked\s+by)\b/iu, body || "") do
       :unknown
     else
-      read_blockers(path <> "/dependencies/blocked_by", settings, request, row, count, 1, MapSet.new())
+      read_blockers(path <> "/dependencies/blocked_by", settings, request, row, count, 1, %{})
     end
   end
 
@@ -168,8 +167,8 @@ defmodule SymphonyElixir.GitHub.Client do
     with {:ok, rows} <- request_with_settings("GET", path, params, nil, settings, request, false),
          true <- is_list(rows) and length(rows) == min(remaining, @page_size),
          true <- Enum.all?(rows, &completed_dependency?(&1, row)),
-         next = Enum.reduce(rows, seen, &MapSet.put(&2, &1["number"])),
-         true <- MapSet.size(next) == MapSet.size(seen) + length(rows) do
+         next = Enum.reduce(rows, seen, &Map.put(&2, &1["number"], true)),
+         true <- map_size(next) == map_size(seen) + length(rows) do
       if remaining < @page_size do
         :ok
       else

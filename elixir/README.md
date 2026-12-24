@@ -261,6 +261,11 @@ codex:
   English “depends on” / “blocked by” notes and unavailable data need manual reconciliation.
   Use native GitHub relationships. Arbitrary prose, hidden dependencies and changes after
   the last read cannot be reliably detected.
+- In queue mode a reservation authorizes at most one turn even when the normal turn limit
+  is higher. The runner refreshes the normalized issue immediately after reservation and
+  again before requesting the turn. Missing, ambiguous, changed or unavailable snapshots
+  fail closed. This cannot prevent changes after the last read, detect an edit reverted
+  between reads or validate a workspace revision. The hold remains on every outcome.
 - Before workspace creation an atomic directory creation reserves `.github-queue-hold` under
   that root. Even an empty hold suppresses further polling across restarts. The runner refuses
   another attempt. Closing or deselecting the head stops routing without terminal cleanup.

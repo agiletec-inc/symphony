@@ -40,6 +40,7 @@ defmodule SymphonyElixir.AgentRunner do
     Logger.info("Starting worker attempt for #{issue_context(issue)} worker_host=#{worker_host_for_log(worker_host)}")
 
     with :ok <- reserve_queue(issue, worker_host),
+         :ok <- verify_queue_snapshot(issue, Keyword.get(opts, :issue_state_fetcher, &Tracker.fetch_issues_by_ids/1)),
          {:ok, workspace} <- Workspace.create_for_issue(issue, worker_host) do
       send_worker_runtime_info(codex_update_recipient, issue, worker_host, workspace)
 
@@ -104,8 +105,22 @@ defmodule SymphonyElixir.AgentRunner do
 
   defp send_worker_runtime_info(_recipient, _issue, _worker_host, _workspace), do: :ok
 
+  defp verify_queue_snapshot(%Issue{native_ref: %{"serial_queue" => true}} = issue, fetch) do
+    with true <- issue.state == "open" and issue.blocked_by == [] and issue_routable?(issue),
+         {:ok, [^issue]} <- fetch.([issue.id]) do
+      :ok
+    else
+      _ -> {:error, :queue_snapshot_changed}
+    end
+  end
+
+  defp verify_queue_snapshot(_, _), do: :ok
+
+  defp turn_limit(%Issue{native_ref: %{"serial_queue" => true}}, _opts), do: 1
+  defp turn_limit(_, opts), do: Keyword.get(opts, :max_turns, Config.settings!().agent.max_turns)
+
   defp run_codex_turns(workspace, issue, codex_update_recipient, opts, worker_host) do
-    max_turns = Keyword.get(opts, :max_turns, Config.settings!().agent.max_turns)
+    max_turns = turn_limit(issue, opts)
     issue_state_fetcher = Keyword.get(opts, :issue_state_fetcher, &Tracker.fetch_issues_by_ids/1)
 
     with {:ok, session} <- AppServer.start_session(workspace, worker_host: worker_host) do
@@ -120,7 +135,8 @@ defmodule SymphonyElixir.AgentRunner do
   defp do_run_codex_turns(app_session, workspace, issue, codex_update_recipient, opts, issue_state_fetcher, turn_number, max_turns) do
     prompt = build_turn_prompt(issue, opts, turn_number, max_turns)
 
-    with {:ok, turn_session} <-
+    with :ok <- verify_queue_snapshot(issue, issue_state_fetcher),
+         {:ok, turn_session} <-
            AppServer.run_turn(
              app_session,
              prompt,

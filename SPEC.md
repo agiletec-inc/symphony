@@ -613,7 +613,8 @@ not require recognizing or validating extension fields unless that extension is 
   - Optional GitHub extension `issue_queue` selects only the first explicit issue number.
     An empty queue disables dispatch. Unknown or incomplete dependencies prevent dispatch.
     A local single-attempt hold survives restart and requires supervised reconciliation.
-    Closure alone MUST NOT advance the queue.
+    A queued runner MUST recheck the reserved snapshot before workspace creation and
+    before its single turn. Closure alone MUST NOT advance the queue.
 - `tracker.required_labels`: list of strings, default `[]`
 - `tracker.active_states`: list of provider-native state names, adapter-defined default
 - `tracker.terminal_states`: list of provider-native state names, adapter-defined default

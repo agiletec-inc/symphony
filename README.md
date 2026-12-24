@@ -10,6 +10,9 @@ _In this [demo video](https://player.vimeo.com/video/1186371009?h=5626e4b899), S
 > [!WARNING]
 > Symphony is a low-key engineering preview for testing in trusted environments.
 
+The Elixir [GitHub pilot](elixir/README.md#github-issues-adapter) supports supervised
+single-issue selection with a persistent local hold. Acceptance and release remain external.
+
 ## Running Symphony
 
 ### Requirements

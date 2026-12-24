@@ -251,6 +251,24 @@ codex:
 - Reads and identity: polling is scoped to the configured repository; `issue.id` is the
   repository issue number, `issue.identifier` is `GH-<number>`, hidden or deleted `404` issues are
   omitted on refresh, and pull requests returned by the Issues API are not dispatchable.
+- Optional supervised pilot: set `tracker.provider.issue_queue: [42, 37]` for priority order.
+  Only #42 can start. Set `[]` to pause. Omitting the key enables ordinary repo polling.
+  Use this build on one local host with a private persistent workspace root, no SSH workers,
+  explicit required labels and `agent.max_concurrent_agents: 1`. Never hot-swap configuration.
+  Older builds ignore this option. Issue numbers are selectors, not proof of approval.
+- The pilot requires a matching issue and dependency summary plus complete matching REST pages.
+  Only distinct same-repo completed leaves qualify (at most 1,000). Nested dependencies,
+  English “depends on” / “blocked by” notes and unavailable data need manual reconciliation.
+  Use native GitHub relationships. Arbitrary prose, hidden dependencies and changes after
+  the last read cannot be reliably detected.
+- Before workspace creation an atomic directory creation reserves `.github-queue-hold` under
+  that root. Even an empty hold suppresses further polling across restarts. The runner refuses
+  another attempt. Closing or deselecting the head stops routing without terminal cleanup.
+  Worker exit, failure, review and closure never release the hold. Stop the service, account
+  for every worker, descendant and external effect, verify the merged revision, staging,
+  issue-specific tests and independent acceptance before archiving a completed hold and
+  selecting the next head. Leave uncertain attempts on hold. This does not isolate writers,
+  secure credentials, stop surviving processes or implement automatic completion.
 - Tool and auth: `github_api` accepts a relative REST `path` plus optional `params` and JSON
   `body`; Symphony executes it host-side with the session-bound token, removes configured tracker
   credentials and provider authentication aliases from the Codex child, and leaves raw tool access

@@ -83,24 +83,112 @@ defmodule SymphonyElixir.GitHub.Client do
 
       state_query ->
         with {:ok, github_settings} <- settings(tracker_settings) do
-          do_fetch_pages(github_settings, state_query, normalized_states, 1, request_fun, [])
+          fetch_candidates(github_settings, state_query, normalized_states, request_fun)
         end
     end
   end
+
+  defp fetch_candidates(%{queue: :all} = config, state_query, states, request) do
+    do_fetch_pages(config, state_query, states, 1, request, [])
+  end
+
+  defp fetch_candidates(config, _, states, request) do
+    if MapSet.member?(states, "open") and File.lstat(queue_hold()) == {:error, :enoent} do
+      queued_issue(config.queue, config, request, states)
+    else
+      {:ok, []}
+    end
+  end
+
+  @doc false
+  @spec queue_hold() :: Path.t()
+  def queue_hold, do: Path.join(Config.local_workspace_root(), ".github-queue-hold")
+
+  defp fetch_issues_by_ids([], _, _), do: {:ok, []}
 
   defp fetch_issues_by_ids(issue_ids, tracker_settings, request_fun) do
-    ids = Enum.uniq(issue_ids)
-
-    case ids do
-      [] ->
-        {:ok, []}
-
-      ids ->
-        with {:ok, github_settings} <- settings(tracker_settings) do
-          fetch_issue_ids(ids, github_settings, request_fun, [])
-        end
+    with {:ok, config} <- settings(tracker_settings) do
+      refresh(config, Enum.uniq(issue_ids), request_fun)
     end
   end
+
+  defp refresh(%{queue: :all} = config, ids, request), do: fetch_issue_ids(ids, config, request, [])
+  defp refresh(%{queue: []}, _, _), do: {:ok, []}
+
+  defp refresh(%{queue: [head | _]} = config, ids, request) do
+    if Integer.to_string(head) in ids do
+      queued_issue(config.queue, config, request, MapSet.new(["open"]))
+    else
+      {:ok, []}
+    end
+  end
+
+  # Only an explicit operator decision can advance the queue. Closing an issue
+  # alone does not prove that staging and independent review were accepted.
+  defp valid_queue?(:all), do: true
+
+  defp valid_queue?(queue) when is_list(queue) do
+    Enum.uniq(queue) == queue and Enum.all?(queue, &(is_integer(&1) and &1 > 0))
+  end
+
+  defp valid_queue?(_), do: false
+
+  defp queued_issue([], _, _, _), do: {:ok, []}
+
+  defp queued_issue([number | _], settings, request, states) do
+    path = repository_issue_path(settings, number)
+    repo_url = settings.api_url <> "/repos/" <> encoded_repo(settings.repo)
+
+    with {:ok, row} <- request_with_settings("GET", path, %{}, nil, settings, request, false),
+         %{"repository_url" => ^repo_url, "number" => ^number, "state" => state} <- row,
+         true <- state == "open" and MapSet.member?(states, state),
+         %Issue{dispatchable: true} = issue <- normalize_issue(row, settings.repo),
+         :ok <- check_dependencies(row, path, settings, request) do
+      {:ok, [%{issue | native_ref: Map.put(issue.native_ref, "serial_queue", true)}]}
+    else
+      {:error, _} = error -> error
+      _ -> {:ok, []}
+    end
+  end
+
+  defp check_dependencies(%{"state" => "open", "body" => body, "issue_dependencies_summary" => %{"blocked_by" => 0, "total_blocked_by" => count}} = row, path, settings, request)
+       when is_integer(count) and count >= 0 and count <= 1000 and (is_binary(body) or is_nil(body)) do
+    if Regex.match?(~r/\b(?:depends\s+on|blocked\s+by)\b/iu, body || "") do
+      :unknown
+    else
+      read_blockers(path <> "/dependencies/blocked_by", settings, request, row, count, 1, MapSet.new())
+    end
+  end
+
+  defp check_dependencies(_, _, _, _), do: :unknown
+
+  defp read_blockers(path, settings, request, row, remaining, page, seen) do
+    params = %{"page" => page, "per_page" => @page_size}
+
+    with {:ok, rows} <- request_with_settings("GET", path, params, nil, settings, request, false),
+         true <- is_list(rows) and length(rows) == min(remaining, @page_size),
+         true <- Enum.all?(rows, &completed_dependency?(&1, row)),
+         next = Enum.reduce(rows, seen, &MapSet.put(&2, &1["number"])),
+         true <- MapSet.size(next) == MapSet.size(seen) + length(rows) do
+      if remaining < @page_size do
+        :ok
+      else
+        read_blockers(path, settings, request, row, remaining - @page_size, page + 1, next)
+      end
+    else
+      {:error, _} = error -> error
+      _ -> :unknown
+    end
+  end
+
+  defp completed_dependency?(
+         %{"repository_url" => repo, "number" => id, "state" => "closed", "state_reason" => "completed", "issue_dependencies_summary" => %{"blocked_by" => 0, "total_blocked_by" => 0}} = dependency,
+         %{"repository_url" => repo, "number" => root}
+       ) do
+    is_integer(id) and id > 0 and id != root and not Map.has_key?(dependency, "pull_request")
+  end
+
+  defp completed_dependency?(_, _), do: false
 
   defp do_fetch_pages(settings, state_query, requested_states, page, request_fun, acc) do
     params = %{
@@ -245,7 +333,7 @@ defmodule SymphonyElixir.GitHub.Client do
 
   defp request_with_settings(method, path, params, body, settings, request_fun, allow_not_found) do
     case request_fun.(method, path, params, body, settings) do
-      {:ok, %{status: status, body: payload}} when status in 200..299 ->
+      {:ok, %{status: status, body: payload}} when status == 200 or (settings.queue == :all and status in 200..299) ->
         {:ok, payload}
 
       {:ok, %{status: 404}} when allow_not_found ->
@@ -288,12 +376,15 @@ defmodule SymphonyElixir.GitHub.Client do
     repo = resolve_setting(provider["repo"], System.get_env("GITHUB_REPO"))
     token = resolve_setting(provider["token"], System.get_env("GITHUB_TOKEN"))
 
+    queue = Map.get(provider, "issue_queue", :all)
+
     cond do
+      not valid_queue?(queue) -> {:error, :invalid_github_issue_queue}
       not valid_api_url?(api_url) -> {:error, :invalid_github_api_url}
       not present_string?(repo) -> {:error, :missing_github_repo}
       not valid_repo?(repo) -> {:error, :invalid_github_repo}
       not present_string?(token) -> {:error, :missing_github_token}
-      true -> {:ok, %{api_url: String.trim_trailing(api_url, "/"), repo: repo, token: token}}
+      true -> {:ok, %{api_url: String.trim_trailing(api_url, "/"), repo: repo, token: token, queue: queue}}
     end
   end
 

@@ -6,6 +6,7 @@ defmodule SymphonyElixir.AgentRunner do
   require Logger
   alias SymphonyElixir.Codex.AppServer
   alias SymphonyElixir.{Config, PromptBuilder, Tracker, Workspace}
+  alias SymphonyElixir.GitHub.Client
   alias SymphonyElixir.Tracker.Issue
 
   @type worker_host :: String.t() | nil
@@ -38,22 +39,41 @@ defmodule SymphonyElixir.AgentRunner do
   defp run_on_worker_host(issue, codex_update_recipient, opts, worker_host) do
     Logger.info("Starting worker attempt for #{issue_context(issue)} worker_host=#{worker_host_for_log(worker_host)}")
 
-    case Workspace.create_for_issue(issue, worker_host) do
-      {:ok, workspace} ->
-        send_worker_runtime_info(codex_update_recipient, issue, worker_host, workspace)
+    with :ok <- reserve_queue(issue, worker_host),
+         :ok <- verify_queue_snapshot(issue, Keyword.get(opts, :issue_state_fetcher, &Tracker.fetch_issues_by_ids/1)),
+         {:ok, workspace} <- Workspace.create_for_issue(issue, worker_host) do
+      send_worker_runtime_info(codex_update_recipient, issue, worker_host, workspace)
 
-        try do
-          with :ok <- Workspace.run_before_run_hook(workspace, issue, worker_host) do
-            run_codex_turns(workspace, issue, codex_update_recipient, opts, worker_host)
-          end
-        after
-          Workspace.run_after_run_hook(workspace, issue, worker_host)
+      try do
+        with :ok <- Workspace.run_before_run_hook(workspace, issue, worker_host) do
+          run_codex_turns(workspace, issue, codex_update_recipient, opts, worker_host)
         end
-
-      {:error, reason} ->
-        {:error, reason}
+      after
+        Workspace.run_after_run_hook(workspace, issue, worker_host)
+      end
     end
   end
+
+  @doc false
+  @spec reserved?(map()) :: boolean()
+  def reserved?(%{native_ref: %{"serial_queue" => true}}), do: File.lstat(Client.queue_hold()) != {:error, :enoent}
+  def reserved?(_), do: false
+
+  # A worker exit cannot prove acceptance or even that all descendants exited.
+  # Never release on DOWN, retries or restart.
+  @doc false
+  @spec reserve_queue(map(), worker_host()) :: :ok | {:error, term()}
+  def reserve_queue(%{native_ref: %{"serial_queue" => true} = ref}, nil) do
+    hold = Client.queue_hold()
+
+    with :ok <- File.mkdir_p(Path.dirname(hold)),
+         :ok <- File.mkdir(hold) do
+      File.write(Path.join(hold, "issue"), "#{ref["repo"]}##{ref["number"]}\n", [:exclusive])
+    end
+  end
+
+  def reserve_queue(%{native_ref: %{"serial_queue" => true}}, _), do: {:error, :local_queue_only}
+  def reserve_queue(_, _), do: :ok
 
   defp codex_message_handler(recipient, issue) do
     fn message ->
@@ -85,8 +105,22 @@ defmodule SymphonyElixir.AgentRunner do
 
   defp send_worker_runtime_info(_recipient, _issue, _worker_host, _workspace), do: :ok
 
+  defp verify_queue_snapshot(%Issue{native_ref: %{"serial_queue" => true}} = issue, fetch) do
+    with true <- issue.state == "open" and issue.blocked_by == [] and issue_routable?(issue),
+         {:ok, [^issue]} <- fetch.([issue.id]) do
+      :ok
+    else
+      _ -> {:error, :queue_snapshot_changed}
+    end
+  end
+
+  defp verify_queue_snapshot(_, _), do: :ok
+
+  defp turn_limit(%Issue{native_ref: %{"serial_queue" => true}}, _opts), do: 1
+  defp turn_limit(_, opts), do: Keyword.get(opts, :max_turns, Config.settings!().agent.max_turns)
+
   defp run_codex_turns(workspace, issue, codex_update_recipient, opts, worker_host) do
-    max_turns = Keyword.get(opts, :max_turns, Config.settings!().agent.max_turns)
+    max_turns = turn_limit(issue, opts)
     issue_state_fetcher = Keyword.get(opts, :issue_state_fetcher, &Tracker.fetch_issues_by_ids/1)
 
     with {:ok, session} <- AppServer.start_session(workspace, worker_host: worker_host) do
@@ -101,7 +135,8 @@ defmodule SymphonyElixir.AgentRunner do
   defp do_run_codex_turns(app_session, workspace, issue, codex_update_recipient, opts, issue_state_fetcher, turn_number, max_turns) do
     prompt = build_turn_prompt(issue, opts, turn_number, max_turns)
 
-    with {:ok, turn_session} <-
+    with :ok <- verify_queue_snapshot(issue, issue_state_fetcher),
+         {:ok, turn_session} <-
            AppServer.run_turn(
              app_session,
              prompt,

@@ -610,6 +610,10 @@ not require recognizing or validating extension fields unless that extension is 
 
 - `tracker.kind`: string, REQUIRED, selects one supported adapter
 - `tracker.provider`: object, default `{}`, adapter-owned endpoint/scope/auth settings
+  - Optional GitHub extension `issue_queue` selects only the first explicit issue number.
+    An empty queue disables dispatch. Unknown or incomplete dependencies prevent dispatch.
+    A local single-attempt hold survives restart and requires supervised reconciliation.
+    Closure alone MUST NOT advance the queue.
 - `tracker.required_labels`: list of strings, default `[]`
 - `tracker.active_states`: list of provider-native state names, adapter-defined default
 - `tracker.terminal_states`: list of provider-native state names, adapter-defined default

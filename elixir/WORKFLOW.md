@@ -1,5 +1,7 @@
 ---
 tracker:
+  # GitHub workflows can use provider.issue_queue: [] to pause on pilot-capable builds.
+  # This Linear example does not configure or authorize GitHub dispatch.
   kind: linear
   provider:
     project_slug: "symphony-0c79b11b75ea"

@@ -1007,10 +1007,10 @@ defmodule SymphonyElixir.Orchestrator do
        when is_binary(issue_id) and is_function(issue_fetcher, 1) do
     case issue_fetcher.([issue_id]) do
       {:ok, [%Issue{} = refreshed_issue | _]} ->
-        if retry_candidate_issue?(refreshed_issue, terminal_states) do
-          {:ok, refreshed_issue}
-        else
-          {:skip, refreshed_issue}
+        cond do
+          AgentRunner.reserved?(refreshed_issue) -> {:skip, :missing}
+          retry_candidate_issue?(refreshed_issue, terminal_states) -> {:ok, refreshed_issue}
+          true -> {:skip, refreshed_issue}
         end
 
       {:ok, []} ->
